@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Boolean, DateTime, Text, JSON
+from sqlalchemy import Column, Integer, Float, String, Boolean, DateTime, Text, JSON
 from sqlalchemy.sql import func
 from app.database import Base
 
@@ -45,10 +45,10 @@ class TradeSignal(Base):
     symbol = Column(String(20))
     bias = Column(String(10))
     tier = Column(String(10))
-    entry_price = Column(Integer)
-    stop_loss = Column(Integer)
-    tp1 = Column(Integer)
-    tp2 = Column(Integer)
+    entry_price = Column(Float)
+    stop_loss = Column(Float)
+    tp1 = Column(Float)
+    tp2 = Column(Float)
     reasoning = Column(Text)
     delivered_telegram = Column(Boolean, default=False)
     created_at = Column(DateTime(timezone=True), default=func.now())

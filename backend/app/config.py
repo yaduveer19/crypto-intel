@@ -1,12 +1,17 @@
+import os
 from pydantic_settings import BaseSettings
 from typing import Optional
 
 
 class Settings(BaseSettings):
-    # LLM
-    llm_api_key: str = "sk-BP2U8RoftMRtikEphIw2d8QB0PtUYnYmlPhLylvMuVnJVNDf"
+    # LLM (strictly from environment — never hardcode secrets)
+    llm_api_key: Optional[str] = os.getenv("LLM_API_KEY") or os.getenv("OPENROUTER_API_KEY") or None
     llm_api_base: str = "https://apihub.agnes-ai.com/v1"
     llm_model: str = "agnes-3.0-flash"
+
+    # Security / CORS
+    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+    jwt_secret: Optional[str] = None
 
     # Database
     database_url: str = "postgresql://cryptouser:cryptopass@postgres:5432/cryptodb"
@@ -27,6 +32,11 @@ class Settings(BaseSettings):
 
     # Symbols
     symbols: list = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        origins = [o.strip() for o in (self.cors_origins or "").split(",") if o.strip()]
+        return origins or ["http://localhost:3000", "http://127.0.0.1:3000"]
 
     @property
     def async_database_url(self) -> str:

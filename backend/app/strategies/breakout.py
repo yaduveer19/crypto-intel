@@ -31,10 +31,18 @@ class BreakoutStrategy(BaseStrategy):
         prev_price = closes[-2] if len(closes) > 1 else current_price
         atr = calculate_atr(highs, lows, closes)
 
-        # Check volume surge (using range as volume proxy)
-        current_range = highs[-1] - lows[-1]
-        avg_range = sum(highs[i] - lows[i] for i in range(-p["band_period"], 0)) / p["band_period"]
-        volume_surge = current_range > avg_range * 1.3
+        # Check real volume surge vs rolling average
+        volumes = [float(c.get("volume", 0) or 0) for c in ohlcv]
+        current_vol = volumes[-1]
+        prev_vols = volumes[-p["band_period"] - 1:-1] if len(volumes) > p["band_period"] else volumes[:-1]
+        avg_vol = (sum(prev_vols) / len(prev_vols)) if prev_vols else 0.0
+        if avg_vol > 0:
+            volume_surge = current_vol > avg_vol * 1.3
+        else:
+            # Fallback only if feed provides zero volume across all bars
+            current_range = highs[-1] - lows[-1]
+            avg_range = sum(highs[i] - lows[i] for i in range(-p["band_period"], 0)) / p["band_period"]
+            volume_surge = current_range > avg_range * 1.3
 
         if current_price > upper and prev_price <= upper and volume_surge:
             entry = current_price

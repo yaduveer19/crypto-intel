@@ -6,7 +6,7 @@ from typing import Optional
 from sqlalchemy import text
 from app.database import SessionLocal
 from app.config import settings
-from app.models.signals import Verdict, LaneAccuracy
+from app.models.signals import Verdict, LaneAccuracy, LaneOutput
 from app.ingestion.binance_client import BinanceClient
 
 logger = logging.getLogger(__name__)
@@ -106,6 +106,9 @@ class Synthesizer:
             "lanes": list(lanes_data.values()),
         }
 
+        if not settings.llm_api_key:
+            return self._fallback_verdict(symbol, current_price, atr, "LLM API key not configured — rule-based fallback")
+
         try:
             response = httpx.post(
                 f"{settings.llm_api_base}/chat/completions",
@@ -143,7 +146,7 @@ class Synthesizer:
                     "current_price": current_price,
                 }
             else:
-                logger.warning(f"[synthesizer] LLM error: {response.status_code} {response.text[:200]}")
+                logger.warning(f"[synthesizer] LLM error: {response.status_code}")
         except Exception as e:
             logger.error(f"[synthesizer] LLM call failed: {e}")
 
@@ -175,6 +178,16 @@ class Synthesizer:
         high_count = sum(1 for lo in lane_outputs if lo.bias == bias and lo.tier == "HIGH")
         tier = "HIGH" if high_count >= 2 else ("MOD" if bias != "NEUTRAL" else "LOW")
 
+        lanes_map = {}
+        for lo in lane_outputs:
+            if lo.lane not in lanes_map:
+                lanes_map[lo.lane] = {
+                    "lane": lo.lane,
+                    "bias": lo.bias,
+                    "tier": lo.tier,
+                    "signals": lo.signals if lo.signals else [],
+                }
+
         return {
             "symbol": symbol,
             "bias": bias,
@@ -184,7 +197,7 @@ class Synthesizer:
             "tp1": round(tp1, 2),
             "tp2": round(tp2, 2),
             "reasoning": reason,
-            "lane_breakdown": [{"lane": lo.lane, "bias": lo.bias, "tier": lo.tier} for lo in lane_outputs[:8]],
+            "lane_breakdown": lanes_map,
             "atr": round(atr, 2),
             "current_price": price,
         }

@@ -33,8 +33,13 @@ class OpeningRangeBreakoutStrategy(BaseStrategy):
             session_klines = [k for k, dt in zip(klines, session_ts) if dt.date() == current_day]
             if len(session_klines) < 2:
                 return []
-            step = max(int(range_minutes / (session_klines[1]["time"] - session_klines[0]["time"])), 1)
-            return session_klines[:max(step, 1)]
+            # Timestamps may be in seconds or milliseconds; convert range_minutes to matching units
+            dt_sec = abs(session_klines[1]["time"] - session_klines[0]["time"])
+            if dt_sec > 10000:  # milliseconds
+                dt_sec = dt_sec / 1000.0
+            bar_seconds = max(dt_sec, 1.0)
+            step = max(int(round((range_minutes * 60.0) / bar_seconds)), 1)
+            return session_klines[:step]
         except Exception:
             return []
 

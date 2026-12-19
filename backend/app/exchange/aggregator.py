@@ -1,19 +1,28 @@
-"""Multi-exchange aggregator — normalizes data from all exchanges, 
-tracks live/simulated status, and provides unified queries."""
+"""Multi-exchange aggregator — normalizes data from all exchanges,
+performs real multi-exchange failover (Binance -> Bybit -> OKX -> Hyperliquid),
+tracks dynamic live/simulated status (reverts on failure), and maintains a
+rolling oldest-first orderbook snapshot ring buffer."""
 
+from collections import deque
 import logging
-import time
+import random
 import threading
+import time
 from typing import Dict, List, Optional, Any
 
-from app.exchange.base import UnifiedExchange, ExchangeError, SYMBOL_MAP
+from app.exchange.base import UnifiedExchange, ExchangeError
 from app.exchange.hyperliquid_client import HyperliquidClient
 from app.exchange.live_ws import create_live_ws
 
 logger = logging.getLogger(__name__)
 
 ALL_EXCHANGES = ["binance", "bybit", "okx", "deribit", "hyperliquid"]
+FAILOVER_CHAIN = ["binance", "bybit", "okx", "hyperliquid"]
 PRIMARY_EXCHANGE = "binance"
+LIVE_STALE_SECONDS = 45.0
+OB_HISTORY_LEN = 30
+
+_FALLBACK_BASES = {"BTCUSDT": 67500.0, "ETHUSDT": 3450.0, "SOLUSDT": 145.0}
 
 
 class ExchangeAggregator:
@@ -22,19 +31,25 @@ class ExchangeAggregator:
         self._hl = HyperliquidClient()
         self._live_ws: Dict[str, Any] = {}
         self._latest = {
-            "trades": {},       # {"binance:BTCUSDT": {time, price, amount, side, exchange}}
-            "orderbook": {},    # {"binance:BTCUSDT": {bids, asks, time}}
-            "bookTicker": {},   # {"binance:BTCUSDT": {bid, ask}}
-            "cvd": {},          # {"BTCUSDT": float}
+            "trades": {},
+            "orderbook": {},
+            "bookTicker": {},
+            "cvd": {},
+        }
+        self._ob_history: Dict[str, deque] = {}
+        self._exchange_health: Dict[str, Dict[str, Any]] = {
+            ex: {"ok": False, "last_ok": 0.0, "last_error": None} for ex in ALL_EXCHANGES
         }
         self._lock = threading.Lock()
         self._ws_started = False
-        self._mode = "simulated"  # "live" if at least one exchange WS/REST works
+        self._last_live_ts = 0.0
+        self._last_source = "simulated"
+        self._mode = "simulated"
 
     # ── REST access ──────────────────────────────────────────
     def _rest(self, exchange: str) -> Optional[UnifiedExchange]:
         if exchange == "hyperliquid":
-            return None  # handled separately
+            return None
         if exchange not in self._rest_clients:
             try:
                 self._rest_clients[exchange] = UnifiedExchange(exchange)
@@ -43,66 +58,119 @@ class ExchangeAggregator:
                 return None
         return self._rest_clients.get(exchange)
 
+    def _chain(self, exchange: Optional[str]) -> List[str]:
+        if exchange:
+            return [exchange] + [ex for ex in FAILOVER_CHAIN if ex != exchange]
+        return list(FAILOVER_CHAIN)
+
+    def _record_success(self, exchange: str):
+        now = time.time()
+        with self._lock:
+            self._last_live_ts = now
+            self._last_source = exchange
+            self._mode = "live"
+            self._exchange_health[exchange] = {"ok": True, "last_ok": now, "last_error": None}
+
+    def _record_failure(self, exchange: str, err: Any):
+        now = time.time()
+        with self._lock:
+            h = self._exchange_health.setdefault(exchange, {"ok": False, "last_ok": 0.0, "last_error": None})
+            h["ok"] = False
+            h["last_error"] = str(err)[:160]
+            if now - self._last_live_ts > LIVE_STALE_SECONDS:
+                self._mode = "simulated"
+                self._last_source = "simulated"
+
+    def _record_ob_snapshot(self, symbol: str, ob: dict):
+        if not ob or not ob.get("bids") or not ob.get("asks"):
+            return
+        snap = {
+            "time": int(ob.get("timestamp") or time.time()),
+            "bids": ob["bids"],
+            "asks": ob["asks"],
+            "exchange": ob.get("exchange", "unknown"),
+        }
+        with self._lock:
+            buf = self._ob_history.setdefault(symbol, deque(maxlen=OB_HISTORY_LEN))
+            buf.append(snap)
+
+    def get_ob_history(self, symbol: str) -> List[dict]:
+        """Return rolling orderbook snapshots sorted oldest-first."""
+        with self._lock:
+            buf = list(self._ob_history.get(symbol, ()))
+        if buf:
+            return sorted(buf, key=lambda s: s["time"])
+        return []
+
     def get_klines(self, symbol: str, exchange: Optional[str] = None, timeframe: str = "1m", limit: int = 100) -> List[dict]:
-        exchanges = [exchange] if exchange else [PRIMARY_EXCHANGE]
-        for ex in exchanges:
+        for ex in self._chain(exchange):
             try:
                 if ex == "hyperliquid":
-                    return self._hl.get_klines(symbol, timeframe, limit)
-                client = self._rest(ex)
-                if client:
-                    return client.get_klines(symbol, timeframe, limit)
+                    data = self._hl.get_klines(symbol, timeframe, limit)
+                else:
+                    client = self._rest(ex)
+                    data = client.get_klines(symbol, timeframe, limit) if client else None
+                if data:
+                    self._record_success(ex)
+                    return data
             except Exception as e:
-                logger.warning(f"[agg] klines {ex} failed: {e}")
-        return self._simulated_klines(symbol, limit)
+                self._record_failure(ex, e)
+                logger.warning(f"[agg] klines {ex} failed for {symbol}: {e}")
+        return self._simulated_klines(symbol, limit, timeframe)
 
     def get_orderbook(self, symbol: str, exchange: Optional[str] = None, limit: int = 20) -> dict:
-        exchanges = [exchange] if exchange else [PRIMARY_EXCHANGE]
-        for ex in exchanges:
+        for ex in self._chain(exchange):
             try:
                 if ex == "hyperliquid":
                     ob = self._hl.get_orderbook(symbol, limit)
                 else:
                     client = self._rest(ex)
                     ob = client.get_orderbook(symbol, limit) if client else None
-                if ob:
-                    self._set_mode("live")
+                if ob and ob.get("bids") and ob.get("asks"):
+                    self._record_success(ex)
+                    self._record_ob_snapshot(symbol, ob)
                     return ob
             except Exception as e:
-                logger.warning(f"[agg] orderbook {ex} failed: {e}")
-        return self._simulated_orderbook(symbol)
+                self._record_failure(ex, e)
+                logger.warning(f"[agg] orderbook {ex} failed for {symbol}: {e}")
+        sim_ob = self._simulated_orderbook(symbol)
+        self._record_ob_snapshot(symbol, sim_ob)
+        return sim_ob
 
     def get_funding_rate(self, symbol: str, exchange: Optional[str] = None) -> Optional[dict]:
-        exchanges = [exchange] if exchange else [PRIMARY_EXCHANGE]
-        for ex in exchanges:
+        for ex in self._chain(exchange):
             try:
                 if ex == "hyperliquid":
                     f = self._hl.get_funding_rate(symbol)
                 else:
                     client = self._rest(ex)
                     f = client.get_funding_rate(symbol) if client else None
-                if f:
+                if f and f.get("rate") is not None:
+                    self._record_success(ex)
                     return f
             except Exception as e:
-                logger.warning(f"[agg] funding {ex} failed: {e}")
-        return {"symbol": symbol, "exchange": "simulated", "rate": 0.0001, "timestamp": int(time.time())}
+                self._record_failure(ex, e)
+                logger.warning(f"[agg] funding {ex} failed for {symbol}: {e}")
+        return {"symbol": symbol, "exchange": "simulated", "rate": None, "timestamp": int(time.time())}
 
     def get_open_interest(self, symbol: str, exchange: Optional[str] = None) -> Optional[dict]:
-        exchanges = [exchange] if exchange else [PRIMARY_EXCHANGE]
-        for ex in exchanges:
+        for ex in self._chain(exchange):
+            if ex == "hyperliquid":
+                continue
             try:
                 client = self._rest(ex)
                 if client:
                     oi = client.get_open_interest(symbol)
-                    if oi:
+                    if oi and oi.get("oi") is not None:
+                        self._record_success(ex)
                         return oi
             except Exception as e:
-                logger.warning(f"[agg] OI {ex} failed: {e}")
+                self._record_failure(ex, e)
+                logger.warning(f"[agg] OI {ex} failed for {symbol}: {e}")
         return {"symbol": symbol, "exchange": "simulated", "oi": 0, "oi_value": 0, "timestamp": int(time.time())}
 
     def get_recent_trades(self, symbol: str, exchange: Optional[str] = None, limit: int = 100) -> List[dict]:
-        exchanges = [exchange] if exchange else [PRIMARY_EXCHANGE]
-        for ex in exchanges:
+        for ex in self._chain(exchange):
             try:
                 if ex == "hyperliquid":
                     t = self._hl.get_recent_trades(symbol, limit)
@@ -110,27 +178,37 @@ class ExchangeAggregator:
                     client = self._rest(ex)
                     t = client.get_recent_trades(symbol, limit) if client else None
                 if t:
-                    self._set_mode("live")
+                    self._record_success(ex)
                     return t
             except Exception as e:
-                logger.warning(f"[agg] trades {ex} failed: {e}")
+                self._record_failure(ex, e)
+                logger.warning(f"[agg] trades {ex} failed for {symbol}: {e}")
         return self._simulated_trades(symbol, limit)
 
     def get_ticker(self, symbol: str, exchange: Optional[str] = None) -> Optional[dict]:
-        exchanges = [exchange] if exchange else [PRIMARY_EXCHANGE]
-        for ex in exchanges:
+        for ex in self._chain(exchange):
             try:
                 if ex == "hyperliquid":
                     t = self._hl.get_ticker(symbol)
                 else:
                     client = self._rest(ex)
                     t = client.get_ticker(symbol) if client else None
-                if t:
-                    self._set_mode("live")
+                if t and t.get("last"):
+                    self._record_success(ex)
                     return t
             except Exception as e:
-                logger.warning(f"[agg] ticker {ex} failed: {e}")
-        return {"symbol": symbol, "last": 50000, "bid": 49900, "ask": 50100, "volume": 0, "exchange": "simulated"}
+                self._record_failure(ex, e)
+                logger.warning(f"[agg] ticker {ex} failed for {symbol}: {e}")
+        base = _FALLBACK_BASES.get(symbol, 100.0)
+        return {
+            "symbol": symbol,
+            "last": base,
+            "bid": round(base * 0.9998, 2),
+            "ask": round(base * 1.0002, 2),
+            "volume": 0.0,
+            "percentage": None,
+            "exchange": "simulated",
+        }
 
     # ── Live WS ingestion ─────────────────────────────────────
     def start_live_streams(self, symbols: List[str]):
@@ -138,7 +216,7 @@ class ExchangeAggregator:
             return
         self._ws_started = True
         for exchange in ["binance", "bybit", "okx", "deribit"]:
-            for symbol in symbols[:2]:  # 2 symbols per exchange to limit connections
+            for symbol in symbols[:2]:
                 key = f"{exchange}:{symbol}"
                 try:
                     ws = create_live_ws(exchange, symbol, {
@@ -150,7 +228,6 @@ class ExchangeAggregator:
                         ws.start()
                         self._live_ws[key] = ws
                         logger.info(f"[agg] live WS started: {key}")
-                        self._set_mode("live")
                 except Exception as e:
                     logger.warning(f"[agg] live WS start failed {key}: {e}")
 
@@ -158,23 +235,30 @@ class ExchangeAggregator:
         for ws in self._live_ws.values():
             try:
                 ws.stop()
-            except:
+            except Exception:
                 pass
         self._live_ws.clear()
+        self._ws_started = False
 
     def _on_trade(self, key: str, payload: dict):
+        ex, symbol = key.split(":", 1)
+        self._record_success(ex)
         with self._lock:
             self._latest["trades"][key] = payload
-            symbol = key.split(":")[1]
             side_mult = 1.0 if payload["side"] == "BUY" else -1.0
             delta = payload["price"] * payload["amount"] * side_mult
-            self._latest["cvd"][symbol] = self._latest["cvd"].get(symbol, 0) + delta
+            self._latest["cvd"][symbol] = self._latest["cvd"].get(symbol, 0.0) + delta
 
     def _on_orderbook(self, key: str, payload: dict):
+        ex, symbol = key.split(":", 1)
+        self._record_success(ex)
         with self._lock:
             self._latest["orderbook"][key] = payload
+        self._record_ob_snapshot(symbol, payload)
 
     def _on_bookticker(self, key: str, payload: dict):
+        ex = key.split(":", 1)[0]
+        self._record_success(ex)
         with self._lock:
             self._latest["bookTicker"][key] = payload
 
@@ -187,40 +271,56 @@ class ExchangeAggregator:
             return self._latest["cvd"].get(symbol, 0.0)
 
     # ── Mode & status ─────────────────────────────────────────
-    def _set_mode(self, mode: str):
-        if mode == "live" and self._mode != "live":
-            self._mode = "live"
-
     def get_mode(self) -> str:
-        return self._mode
+        with self._lock:
+            if self._last_live_ts and (time.time() - self._last_live_ts <= LIVE_STALE_SECONDS):
+                return "live"
+            self._mode = "simulated"
+            return "simulated"
+
+    def get_last_source(self) -> str:
+        with self._lock:
+            if self._last_live_ts and (time.time() - self._last_live_ts <= LIVE_STALE_SECONDS):
+                return self._last_source
+            return "simulated"
 
     def get_status(self) -> dict:
+        mode = self.get_mode()
+        with self._lock:
+            active_ws_ex = {k.split(":")[0] for k in self._live_ws}
+            health = {ex: dict(info) for ex, info in self._exchange_health.items()}
+            last_live_ts = self._last_live_ts
         return {
-            "mode": self._mode,
+            "mode": mode,
+            "last_live_ts": int(last_live_ts * 1000) if last_live_ts else None,
+            "failover_chain": FAILOVER_CHAIN,
             "exchanges": {
-                "binance": {"live_ws": "binance" in [k.split(":")[0] for k in self._live_ws]},
-                "bybit": {"live_ws": "bybit" in [k.split(":")[0] for k in self._live_ws]},
-                "okx": {"live_ws": "okx" in [k.split(":")[0] for k in self._live_ws]},
-                "deribit": {"live_ws": "deribit" in [k.split(":")[0] for k in self._live_ws]},
-                "hyperliquid": {"live_ws": True, "note": "via hl_bridge on :8765"},
+                "binance": {"live_ws": "binance" in active_ws_ex, **health.get("binance", {})},
+                "bybit": {"live_ws": "bybit" in active_ws_ex, **health.get("bybit", {})},
+                "okx": {"live_ws": "okx" in active_ws_ex, **health.get("okx", {})},
+                "deribit": {"live_ws": "deribit" in active_ws_ex, **health.get("deribit", {})},
+                "hyperliquid": {"live_ws": False, "note": "via hl_bridge on :8765", **health.get("hyperliquid", {})},
             },
         }
 
     # ── Simulated fallbacks (dashboard never blank) ───────────
-    def _simulated_klines(self, symbol: str, limit: int) -> List[dict]:
-        base = {"BTCUSDT": 67000, "ETHUSDT": 3400, "SOLUSDT": 140}.get(symbol, 100)
+    def _simulated_klines(self, symbol: str, limit: int, timeframe: str = "1m") -> List[dict]:
+        step_sec = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400}.get(timeframe, 60)
+        base = _FALLBACK_BASES.get(symbol, 100.0)
         out = []
-        t = int(time.time()) - limit * 60
-        price = base * 0.98
+        t = int(time.time()) - limit * step_sec
+        price = base * 0.99
         for i in range(limit):
-            import random
-            drift = (random.random() - 0.48) * 0.002
-            price *= (1 + drift)
+            drift = (random.random() - 0.49) * 0.0025
+            o = price
+            price = max(0.01, price * (1 + drift))
+            hi = max(o, price) * (1 + random.uniform(0.0002, 0.0015))
+            lo = min(o, price) * (1 - random.uniform(0.0002, 0.0015))
             out.append({
-                "time": t + i * 60,
-                "open": round(price, 2),
-                "high": round(price * 1.001, 2),
-                "low": round(price * 0.999, 2),
+                "time": t + i * step_sec,
+                "open": round(o, 2),
+                "high": round(hi, 2),
+                "low": round(lo, 2),
                 "close": round(price, 2),
                 "volume": round(random.uniform(5, 50), 2),
                 "exchange": "simulated",
@@ -228,22 +328,20 @@ class ExchangeAggregator:
         return out
 
     def _simulated_orderbook(self, symbol: str) -> dict:
-        import random
-        base = {"BTCUSDT": 67000, "ETHUSDT": 3400, "SOLUSDT": 140}.get(symbol, 100)
+        base = _FALLBACK_BASES.get(symbol, 100.0)
         mid = base * (1 + random.uniform(-0.001, 0.001))
         bids = [[round(mid * (1 - i * 0.0001), 2), round(random.uniform(0.1, 5), 3)] for i in range(1, 16)]
         asks = [[round(mid * (1 + i * 0.0001), 2), round(random.uniform(0.1, 5), 3)] for i in range(1, 16)]
         return {"symbol": symbol, "exchange": "simulated", "bids": bids, "asks": asks, "timestamp": int(time.time())}
 
     def _simulated_trades(self, symbol: str, limit: int) -> List[dict]:
-        import random
-        base = {"BTCUSDT": 67000, "ETHUSDT": 3400, "SOLUSDT": 140}.get(symbol, 100)
+        base = _FALLBACK_BASES.get(symbol, 100.0)
         out = []
-        t = int(time.time())
+        t = int(time.time()) - limit
         for i in range(limit):
             side = "BUY" if random.random() > 0.5 else "SELL"
             out.append({
-                "time": t - i,
+                "time": t + i,
                 "price": round(base * (1 + random.uniform(-0.0005, 0.0005)), 2),
                 "amount": round(random.uniform(0.01, 2), 4),
                 "side": side,

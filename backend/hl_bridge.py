@@ -1,10 +1,11 @@
 # Hyperliquid WebSocket Bridge — standalone, no SDK needed.
-# Subscribes to Hyperliquid public streams (mids, l2Book, trades)
+# Subscribes to Hyperliquid public streams (mids, l2Book, trades, activeAssetCtx)
 # and rebroadcasts normalized JSON to any client connected to ws://localhost:8765
 #
 # Usage:  python hl_bridge.py  (optionally pass port:  python hl_bridge.py 9000)
 
 import asyncio
+from collections import deque
 import json
 import logging
 import os
@@ -22,9 +23,10 @@ except ImportError:
 HL_WS = os.environ.get("HL_WS_URL", "wss://api.hyperliquid.xyz/ws")
 DEFAULT_COINS = ["BTC", "ETH", "SOL"]
 BRIDGE_PORT = int(os.environ.get("HL_BRIDGE_PORT", "8765"))
+MAX_TRADES_PER_COIN = 500
 
 clients = set()
-last_state = {"mids": {}, "l2": {}, "trades": {}}
+last_state = {"mids": {}, "l2": {}, "trades": {}, "ctx": {}}
 
 
 def normalize(channel: str, data) -> dict:
@@ -33,14 +35,22 @@ def normalize(channel: str, data) -> dict:
     if channel == "l2Book":
         book = data if isinstance(data, dict) else {}
         levels = book.get("levels", [[], []])
-        asks, bids = levels[0], levels[1]
+        # Hyperliquid l2Book: levels[0] = bids, levels[1] = asks. Guard defensively.
+        raw_0 = levels[0] if len(levels) > 0 and isinstance(levels[0], list) else []
+        raw_1 = levels[1] if len(levels) > 1 and isinstance(levels[1], list) else []
+        side_0 = [[float(x["px"]), float(x["sz"])] for x in raw_0]
+        side_1 = [[float(x["px"]), float(x["sz"])] for x in raw_1]
+        if side_0 and side_1 and side_0[0][0] > side_1[0][0]:
+            bids, asks = side_1, side_0
+        else:
+            bids, asks = side_0, side_1
         return {
             "type": "hl_orderbook",
             "data": {
                 "coin": book.get("coin", ""),
                 "time": book.get("time", 0),
-                "asks": [[float(a["px"]), float(a["sz"])] for a in asks],
-                "bids": [[float(b["px"]), float(b["sz"])] for b in bids],
+                "bids": bids,
+                "asks": asks,
             },
         }
     if channel == "trades":
@@ -57,8 +67,11 @@ def normalize(channel: str, data) -> dict:
                     "hash": t.get("hash", ""),
                 }
                 for t in trades
+                if "px" in t and "sz" in t
             ],
         }
+    if channel == "activeAssetCtx":
+        return {"type": "hl_asset_ctx", "data": data}
     return {"type": channel, "data": data}
 
 
@@ -68,7 +81,7 @@ async def fanout(message: dict):
         return
     payload = json.dumps(message, default=str)
     dead = set()
-    for c in clients:
+    for c in list(clients):
         try:
             await c.send(payload)
         except Exception:
@@ -83,6 +96,7 @@ async def hl_listener():
     for coin in coins:
         subscriptions.append({"type": "l2Book", "coin": coin})
         subscriptions.append({"type": "trades", "coin": coin})
+        subscriptions.append({"type": "activeAssetCtx", "coin": coin})
 
     while True:
         try:
@@ -90,7 +104,6 @@ async def hl_listener():
             async with websockets.connect(HL_WS, ping_interval=20, ping_timeout=20) as ws:
                 for sub in subscriptions:
                     await ws.send(json.dumps({"method": "subscribe", "subscription": sub}))
-                await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "activeAssetCtx"}}))
                 logger.info("Subscribed. Streaming...")
                 async for raw in ws:
                     try:
@@ -100,18 +113,31 @@ async def hl_listener():
                     channel = msg.get("channel")
                     data = msg.get("data")
                     if channel == "subscriptionResponse":
-                        logger.info(f"Sub ok: {data.get('subscription')}")
+                        logger.info(f"Sub ok: {(data or {}).get('subscription')}")
                         continue
                     if not channel or data is None:
                         continue
                     norm = normalize(channel, data)
-                    if channel in ("mids", "allMids"):
+                    if channel in ("mids", "allMids") and isinstance(data, dict):
                         last_state["mids"].update(data.get("mids") or {})
-                        norm["data"] = {"mids": last_state["mids"]}
-                    elif channel == "l2Book":
-                        last_state["l2"][data.get("coin", "")] = norm
+                        norm["data"] = {"mids": dict(last_state["mids"])}
+                    elif channel == "l2Book" and isinstance(data, dict):
+                        coin = data.get("coin", "")
+                        if coin:
+                            last_state["l2"][coin] = norm
                     elif channel == "trades":
-                        last_state["trades"].setdefault(data[0]["coin"], []).extend(norm["data"])
+                        norm_trades = norm.get("data") or []
+                        if norm_trades:
+                            coin = norm_trades[0].get("coin", "")
+                            if coin:
+                                buf = last_state["trades"].setdefault(coin, deque(maxlen=MAX_TRADES_PER_COIN))
+                                buf.extend(norm_trades)
+                        else:
+                            continue
+                    elif channel == "activeAssetCtx" and isinstance(data, dict):
+                        coin = data.get("coin", "")
+                        if coin:
+                            last_state["ctx"][coin] = norm
                     await fanout(norm)
         except asyncio.CancelledError:
             raise
@@ -127,7 +153,9 @@ async def bridge_server(port: int):
         try:
             if last_state["mids"]:
                 await ws.send(json.dumps({"type": "hl_mids", "data": {"mids": last_state["mids"]}}, default=str))
-            for coin, entry in list(last_state["l2"].items())[-5:]:
+            for entry in list(last_state["l2"].values())[-5:]:
+                await ws.send(json.dumps(entry, default=str))
+            for entry in list(last_state["ctx"].values())[-5:]:
                 await ws.send(json.dumps(entry, default=str))
             async for _ in ws:
                 pass

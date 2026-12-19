@@ -75,8 +75,19 @@ class LiveWebSocketBase:
 
     def stop(self):
         self._running = False
-        if self._loop:
-            self._loop.call_soon_threadsafe(self._loop.stop)
+        if self._loop and self._loop.is_running():
+            async def _close():
+                if self.ws is not None:
+                    try:
+                        await self.ws.close()
+                    except Exception:
+                        pass
+            try:
+                asyncio.run_coroutine_threadsafe(_close(), self._loop)
+            except Exception:
+                pass
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
 
     # ── thread-safe emit helpers ──────────────────────────────
     def emit(self, key: str, payload: dict):
@@ -92,20 +103,15 @@ class BinanceFuturesWS(LiveWebSocketBase):
     STREAM = "wss://fstream.binance.com/stream"
 
     def __init__(self, symbol: str, handlers: dict):
-        self.symbol = symbol.lower().replace("usdt", "usdt")
-        self.sub_payload = {
-            "method": "SUBSCRIBE",
-            "params": [
-                f"{self.symbol}@aggTrade",
-                f"{self.symbol}@depth20@100ms",
-                f"{self.symbol}@bookTicker",
-            ],
-            "id": 1,
-        }
-        super().__init__(f"{self.STREAM}?streams={self.symbol}@aggTrade/{self.symbol}@depth20@100ms/{self.symbol}@bookTicker", handlers)
+        self.symbol = symbol.lower()
+        super().__init__(
+            f"{self.STREAM}?streams={self.symbol}@aggTrade/{self.symbol}@depth20@100ms/{self.symbol}@bookTicker",
+            handlers,
+        )
 
     async def on_connect(self):
-        await self.ws.send(json.dumps(self.sub_payload))
+        # Combined stream URL already subscribes to aggTrade, depth20, and bookTicker.
+        return None
 
     async def dispatch(self, data: dict):
         stream = data.get("stream", "")
@@ -135,7 +141,8 @@ class BinanceFuturesWS(LiveWebSocketBase):
 
 class BybitWS(LiveWebSocketBase):
     def __init__(self, symbol: str, handlers: dict):
-        self.sym = symbol.lower()
+        # Bybit v5 linear streams require UPPERCASE symbols (e.g. BTCUSDT)
+        self.sym = symbol.upper()
         super().__init__("wss://stream.bybit.com/v5/public/linear", handlers)
         self.symbol = symbol
 
@@ -175,7 +182,8 @@ class BybitWS(LiveWebSocketBase):
 
 class OKXWS(LiveWebSocketBase):
     def __init__(self, symbol: str, handlers: dict):
-        self.sym = f"{symbol.replace('USDT', '')}-USDT"
+        base = symbol.upper().replace("USDT", "")
+        self.sym = f"{base}-USDT-SWAP"
         super().__init__("wss://ws.okx.com:8443/ws/v5/public", handlers)
         self.symbol = symbol
 

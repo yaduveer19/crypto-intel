@@ -1,6 +1,7 @@
 import json
 import logging
-from datetime import datetime, timezone
+import asyncio
+from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, Query, HTTPException
 from sqlalchemy.orm import Session
 from sqlalchemy import desc
@@ -50,15 +51,18 @@ def get_lanes(symbol: str, db: Session = Depends(get_db)):
     if not symbol.endswith("USDT"):
         symbol += "USDT"
 
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=1)
     lanes = db.query(LaneOutput).filter(
         LaneOutput.symbol.in_([symbol, "GLOBAL"]),
-        LaneOutput.time > datetime.now(timezone.utc).timestamp() - 3600,
+        LaneOutput.time > cutoff,
     ).order_by(desc(LaneOutput.time)).limit(20).all()
 
     result = {}
+    latest_ts = {}
     for lane in lanes:
         key = lane.lane
-        if key not in result or lane.time > result[key]["time"]:
+        if key not in latest_ts or lane.time > latest_ts[key]:
+            latest_ts[key] = lane.time
             result[key] = {
                 "lane": lane.lane,
                 "symbol": lane.symbol,
@@ -93,53 +97,58 @@ async def copilot_chat(body: dict):
 
     client = BinanceClient()
     try:
-        current_price = client.get_current_price(symbol)
+        current_price = await asyncio.to_thread(client.get_current_price, symbol)
         price_context = f"Current {symbol} price is ${current_price:.2f}."
-    except:
+    except Exception:
         current_price = None
         price_context = ""
 
+    if not settings.llm_api_key:
+        return {"reply": "Copilot is unavailable: LLM_API_KEY is not configured.", "context_price": current_price}
+
     try:
         import httpx
-        response = httpx.post(
-            f"{settings.llm_api_base}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {settings.llm_api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": settings.llm_model,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": f"You are Crypto Intel AI — a elite crypto trading assistant and market analyst. "
-                                   f"You have deep expertise in: technical analysis (RSI, MACD, EMA, Bollinger Bands, support/resistance), "
-                                   f"on-chain metrics (whale moves, exchange flows, fee revenue), derivatives (funding rates, OI, liquidation levels), "
-                                   f"macro (DXY, Fed policy, gold correlation), and crypto narratives (ETF flows, regulation, L1/L2 trends). "
-                                   f"{price_context} "
-                                   f"Today is {datetime.now().strftime('%Y-%m-%d %H:%M UTC')}. "
-                                   f"Current active strategies on platform: Trend Following (EMA crossover), RSI Mean Reversion, "
-                                   f"MACD Momentum, Breakout (Bollinger Bands), Grid Levels (S/R zones). "
-                                   f"Rules: Be confident, data-driven, and specific. Use real price levels and indicators. "
-                                   f"Analyze markets like a professional trader — reference support/resistance, order flow, and market structure. "
-                                   f"If user asks non-crypto questions, still answer helpfully but steer toward trading insights. "
-                                   f"Always include: '⚠️ Not financial advice. DYOR.' at the end of trading analysis.",
-                    },
-                    {"role": "user", "content": message},
-                ],
-                "temperature": 0.5,
-                "max_tokens": 800,
-            },
-            timeout=30,
-        )
+        async with httpx.AsyncClient(timeout=30) as http_client:
+            response = await http_client.post(
+                f"{settings.llm_api_base}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {settings.llm_api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": settings.llm_model,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": f"You are Crypto Intel AI — an elite crypto trading assistant and market analyst. "
+                                       f"You have deep expertise in: technical analysis (RSI, MACD, EMA, Bollinger Bands, support/resistance), "
+                                       f"on-chain metrics (whale moves, exchange flows, fee revenue), derivatives (funding rates, OI, liquidation levels), "
+                                       f"macro (DXY, Fed policy, gold correlation), and crypto narratives (ETF flows, regulation, L1/L2 trends). "
+                                       f"{price_context} "
+                                       f"Today is {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}. "
+                                       f"Current active strategies on platform: Trend Following (EMA crossover), RSI Mean Reversion, "
+                                       f"MACD Momentum, Breakout (Bollinger Bands), Grid Levels (S/R zones). "
+                                       f"Rules: Be confident, data-driven, and specific. Use real price levels and indicators. "
+                                       f"Analyze markets like a professional trader — reference support/resistance, order flow, and market structure. "
+                                       f"If user asks non-crypto questions, still answer helpfully but steer toward trading insights. "
+                                       f"Always include: 'Not financial advice. DYOR.' at the end of trading analysis.",
+                        },
+                        {"role": "user", "content": message},
+                    ],
+                    "temperature": 0.5,
+                    "max_tokens": 800,
+                },
+            )
 
         if response.status_code == 200:
             reply = response.json()["choices"][0]["message"]["content"]
             return {"reply": reply, "context_price": current_price}
         else:
-            return {"reply": f"LLM API error ({response.status_code}): {response.text[:200]}", "context_price": current_price}
+            logger.warning(f"[copilot] LLM upstream error status={response.status_code}")
+            return {"reply": f"LLM service error ({response.status_code})", "context_price": current_price}
     except Exception as e:
-        return {"reply": f"Service unavailable: {str(e)}", "context_price": current_price}
+        logger.warning(f"[copilot] LLM request failed: {type(e).__name__}")
+        return {"reply": "LLM service temporarily unavailable.", "context_price": current_price}
 
 
 @router.post("/simulate")

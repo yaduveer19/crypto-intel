@@ -1,7 +1,6 @@
 'use client'
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react'
-
-const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
+import { API_BASE, authLogin, authMe, authRegister } from '@/lib/api'
 
 interface User {
   id: number
@@ -19,6 +18,8 @@ interface AuthContextType {
   loading: boolean
 }
 
+const DEMO_USER: User = { id: 1, email: 'demo@cryptointel.io', name: 'Demo User', plan: 'pro' }
+
 const AuthContext = createContext<AuthContextType>({} as AuthContextType)
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
@@ -27,51 +28,49 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true)
 
   useEffect(() => {
-    const t = localStorage.getItem('token')
-    if (t) {
+    const t = typeof window !== 'undefined' ? window.localStorage.getItem('token') : null
+    if (t && t !== 'demo-session') {
       setToken(t)
-      fetch(`${API}/api/auth/me`, { headers: { Authorization: `Bearer ${t}` } })
-        .then((r) => r.ok ? r.json() : Promise.reject())
+      authMe(t)
         .then((u) => setUser(u))
-        .catch(() => { localStorage.removeItem('token'); setToken(null) })
+        .catch(() => {
+          try { window.localStorage.removeItem('token') } catch {}
+          setToken('demo-session')
+          setUser(DEMO_USER)
+        })
         .finally(() => setLoading(false))
     } else {
-      // Login bypass: demo session so all pages work without auth
+      // Demo session so terminal routes remain usable without auth backend
       setToken('demo-session')
-      setUser({ id: 1, email: 'demo@cryptointel.io', name: 'Demo User', plan: 'pro' })
+      setUser(DEMO_USER)
       setLoading(false)
     }
   }, [])
 
   const login = useCallback(async (email: string, password: string) => {
-    const r = await fetch(`${API}/api/auth/login`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password }),
-    })
-    if (!r.ok) { const e = await r.json(); throw new Error(e.detail || 'Login failed') }
-    const d = await r.json()
-    localStorage.setItem('token', d.token)
+    const d = await authLogin(email, password)
+    if (!d?.token) throw new Error('Invalid login response')
+    window.localStorage.setItem('token', d.token)
     setToken(d.token)
     setUser(d.user)
   }, [])
 
   const register = useCallback(async (email: string, password: string, name: string) => {
-    const r = await fetch(`${API}/api/auth/register`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password, name }),
-    })
-    if (!r.ok) { const e = await r.json(); throw new Error(e.detail || 'Registration failed') }
-    const d = await r.json()
-    localStorage.setItem('token', d.token)
+    const d = await authRegister(email, password, name)
+    if (!d?.token) throw new Error('Invalid registration response')
+    window.localStorage.setItem('token', d.token)
     setToken(d.token)
     setUser(d.user)
   }, [])
 
   const logout = useCallback(() => {
-    localStorage.removeItem('token')
+    try { window.localStorage.removeItem('token') } catch {}
     setToken(null)
     setUser(null)
   }, [])
+
+  // Keep reference to API_BASE exported for diagnostics if needed
+  void API_BASE
 
   return (
     <AuthContext.Provider value={{ user, token, login, register, logout, loading }}>

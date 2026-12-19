@@ -38,18 +38,20 @@ class VWAPReversionStrategy(BaseStrategy):
         dist = (price - vwap) / vwap if vwap else 0
         sl_mult = params["atr_multiplier_sl"]
         tp_mult = params["atr_multiplier_tp"]
-        volume_confirm = last.get("volume", 0) or 0 > sum((k.get("volume", 0) or 0) for k in ohlcv[-10:]) / 10 * 0.8
+        avg_vol = sum((k.get("volume", 0) or 0) for k in ohlcv[-10:]) / 10.0
+        volume_confirm = (last.get("volume", 0) or 0) > avg_vol * 0.8
 
-        if price < vwap * (1 - dev) and trend > 0:
+        if price < vwap * (1 - dev) and price > trend:
             if not volume_confirm:
                 return StrategyResult(bias="BULL", tier="MOD", entry_price=price, stop_loss=round(price - atr * sl_mult, 2),
                                       tp1=round(vwap, 2), tp2=round(vwap + atr * tp_mult, 2),
-                                      reasoning=f"Price {dist*100:.2f}% below VWAP ({vwap:.2f}) in an uptrend — mean reversion long. Volume weak, keep size modest.")
+                                      reasoning=f"Price {dist*100:.2f}% below VWAP ({vwap:.2f}) above EMA50 ({trend:.2f}) — mean reversion long. Volume weak, keep size modest.")
             return StrategyResult(bias="BULL", tier="HIGH", entry_price=price, stop_loss=round(price - atr * sl_mult, 2),
                                   tp1=round(vwap, 2), tp2=round(vwap + atr * tp_mult, 2),
-                                  reasoning=f"Price {dist*100:.2f}% below VWAP with above-average volume — high-conviction mean reversion long back to VWAP {vwap:.2f}.")
-        if price > vwap * (1 + dev) and trend < 0:
-            return StrategyResult(bias="BEAR", tier="HIGH", entry_price=price, stop_loss=round(price + atr * sl_mult, 2),
+                                  reasoning=f"Price {dist*100:.2f}% below VWAP with above-average volume above EMA50 ({trend:.2f}) — high-conviction mean reversion long back to VWAP {vwap:.2f}.")
+        if price > vwap * (1 + dev) and price < trend:
+            tier = "HIGH" if volume_confirm else "MOD"
+            return StrategyResult(bias="BEAR", tier=tier, entry_price=price, stop_loss=round(price + atr * sl_mult, 2),
                                   tp1=round(vwap, 2), tp2=round(vwap - atr * tp_mult, 2),
-                                  reasoning=f"Price {dist*100:.2f}% above VWAP in a downtrend — mean reversion short back to VWAP {vwap:.2f}.")
+                                  reasoning=f"Price {dist*100:.2f}% above VWAP below EMA50 ({trend:.2f}) — mean reversion short back to VWAP {vwap:.2f}.")
         return StrategyResult(bias="NEUTRAL", reasoning=f"Price {dist*100:.2f}% from VWAP — within normal range, no edge.")

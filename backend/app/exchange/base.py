@@ -41,7 +41,7 @@ class UnifiedExchange:
         try:
             self.exchange = getattr(ccxt, class_name)({
                 "enableRateLimit": True,
-                "timeout": 15000,
+                "timeout": 3500,
             })
         except Exception as e:
             raise ExchangeError(f"ccxt init failed for {exchange_name}: {e}")
@@ -77,12 +77,18 @@ class UnifiedExchange:
             bid = float(t.get("bid") or 0)
             ask = float(t.get("ask") or 0)
             last = float(t.get("last") or t.get("close") or (bid + ask) / 2 or 0)
+            pct = t.get("percentage")
+            pct_val = round(float(pct), 2) if pct is not None else None
             return {
                 "symbol": symbol,
                 "last": last,
                 "bid": bid,
                 "ask": ask,
                 "volume": float(t.get("baseVolume") or 0),
+                "quote_volume": float(t.get("quoteVolume") or 0),
+                "high": float(t.get("high") or 0) or None,
+                "low": float(t.get("low") or 0) or None,
+                "percentage": pct_val,
                 "exchange": self.name,
             }
         except Exception as e:
@@ -108,10 +114,13 @@ class UnifiedExchange:
         try:
             ccxt_sym = self._to_ccxt_symbol(symbol)
             f = self.exchange.fetch_funding_rate(ccxt_sym)
+            raw_rate = f.get("fundingRate")
+            if raw_rate is None:
+                return None
             return {
                 "symbol": symbol,
                 "exchange": self.name,
-                "rate": float(f.get("fundingRate", 0)),
+                "rate": float(raw_rate),
                 "timestamp": int(time.time()),
             }
         except Exception as e:
@@ -125,8 +134,8 @@ class UnifiedExchange:
             return {
                 "symbol": symbol,
                 "exchange": self.name,
-                "oi": float(oi.get("openInterestAmount", 0)),
-                "oi_value": float(oi.get("openInterestValue", 0)),
+                "oi": float(oi.get("openInterestAmount") or 0),
+                "oi_value": float(oi.get("openInterestValue") or 0),
                 "timestamp": int(time.time()),
             }
         except Exception as e:

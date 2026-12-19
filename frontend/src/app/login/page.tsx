@@ -1,13 +1,16 @@
 'use client'
 import React, { useState } from 'react'
-import { useAuth } from '@/context/AuthContext'
+import Link from 'next/link'
 import { useRouter } from 'next/navigation'
+import { AlertCircle, ArrowLeft, Eye, EyeOff, Terminal } from 'lucide-react'
+import { useAuth } from '@/context/AuthContext'
 
 export default function LoginPage() {
   const { login } = useAuth()
   const router = useRouter()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
 
@@ -19,45 +22,93 @@ export default function LoginPage() {
       await login(email, password)
       router.push('/dashboard')
     } catch (err: any) {
-      setError(err.message || 'Login failed')
+      setError(err?.message || 'Login failed')
     }
     setLoading(false)
   }
 
   return (
     <div className="min-h-screen bg-dark-900 flex items-center justify-center px-4">
-      <div className="glass rounded-2xl p-8 w-full max-w-md border border-dark-500">
+      <div className="glass rounded-2xl p-8 w-full max-w-md hairline-gold animate-fade-in">
         <div className="text-center mb-8">
-          <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-accent-blue to-accent-purple flex items-center justify-center text-white font-bold text-lg mx-auto mb-3">CI</div>
-          <h1 className="text-2xl font-bold text-white">Welcome back</h1>
-          <p className="text-text-secondary text-sm mt-1">Sign in to your Crypto Intel account</p>
+          <div className="w-11 h-11 rounded-xl bg-accent-gold/15 border border-accent-gold/35 flex items-center justify-center text-accent-gold mx-auto mb-4">
+            <Terminal className="w-5 h-5" />
+          </div>
+          <div className="label-micro text-accent-gold mb-1.5">Operator Access</div>
+          <h1 className="text-2xl font-display font-semibold text-text-primary tracking-tight">Welcome back</h1>
+          <p className="text-text-secondary text-xs mt-1">Sign in to your Crypto Intel terminal</p>
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
-            <label className="text-sm text-text-secondary block mb-1">Email</label>
-            <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} required
-              className="w-full bg-dark-700 text-white rounded-lg px-4 py-3 border border-dark-500 focus:outline-none focus:border-accent-blue/50" placeholder="you@example.com" />
+            <label htmlFor="login-email" className="label-micro text-text-secondary block mb-1.5">
+              Email
+            </label>
+            <input
+              id="login-email"
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              required
+              autoComplete="email"
+              className="w-full bg-dark-850 text-text-primary rounded-lg px-3.5 py-2.5 border border-white/[0.09] text-sm focus:outline-none focus:border-accent-gold/50 placeholder:text-text-muted"
+              placeholder="operator@example.com"
+            />
           </div>
+
           <div>
-            <label className="text-sm text-text-secondary block mb-1">Password</label>
-            <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required
-              className="w-full bg-dark-700 text-white rounded-lg px-4 py-3 border border-dark-500 focus:outline-none focus:border-accent-blue/50" placeholder="••••••••" />
+            <label htmlFor="login-password" className="label-micro text-text-secondary block mb-1.5">
+              Password
+            </label>
+            <div className="relative">
+              <input
+                id="login-password"
+                type={showPassword ? 'text' : 'password'}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+                autoComplete="current-password"
+                className="w-full bg-dark-850 text-text-primary rounded-lg pl-3.5 pr-10 py-2.5 border border-white/[0.09] text-sm focus:outline-none focus:border-accent-gold/50 placeholder:text-text-muted"
+                placeholder="Enter password"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-text-muted hover:text-text-primary transition p-1"
+              >
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
           </div>
 
-          {error && <p className="text-accent-red text-sm">{error}</p>}
+          {error && (
+            <div className="flex items-center gap-2 bg-accent-red/10 border border-accent-red/30 text-accent-red rounded-lg px-3 py-2 text-xs">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+              <span>{error}</span>
+            </div>
+          )}
 
-          <button type="submit" disabled={loading}
-            className="w-full bg-accent-blue/20 text-accent-blue py-3 rounded-lg font-medium hover:bg-accent-blue/30 transition disabled:opacity-40">
+          <button
+            type="submit"
+            disabled={loading}
+            className="w-full bg-accent-gold text-dark-950 py-2.5 rounded-lg text-sm font-semibold hover:brightness-110 transition disabled:opacity-40"
+          >
             {loading ? 'Signing in...' : 'Sign In'}
           </button>
         </form>
 
-        <p className="text-center text-sm text-text-secondary mt-6">
-          Don&apos;t have an account? <a href="/signup" className="text-accent-blue hover:underline">Sign up</a>
+        <p className="text-center text-xs text-text-secondary mt-6">
+          Don&apos;t have an account?{' '}
+          <Link href="/signup" className="text-accent-gold hover:underline font-medium">
+            Create account
+          </Link>
         </p>
-        <p className="text-center text-xs text-text-secondary mt-3">
-          <a href="/" className="hover:text-white">← Back to home</a>
+        <p className="text-center text-xs text-text-muted mt-3">
+          <Link href="/" className="inline-flex items-center gap-1 hover:text-text-primary transition">
+            <ArrowLeft className="w-3 h-3" />
+            <span>Back to home</span>
+          </Link>
         </p>
       </div>
     </div>

@@ -94,10 +94,10 @@ def create_manual_signal(body: ManualSignal, user: User = Depends(get_current_us
         symbol=body.symbol.upper(),
         bias=body.bias.upper(),
         tier=body.tier.upper(),
-        entry_price=int(body.entry_price),
-        stop_loss=int(body.stop_loss),
-        tp1=int(body.tp1),
-        tp2=int(body.tp2),
+        entry_price=float(body.entry_price),
+        stop_loss=float(body.stop_loss),
+        tp1=float(body.tp1),
+        tp2=float(body.tp2),
         reasoning=body.reasoning,
     )
     db.add(signal)
@@ -168,10 +168,10 @@ def run_all_strategies(user: User = Depends(get_current_user), db: Session = Dep
                     symbol=sc.symbol,
                     bias=result.bias,
                     tier=result.tier,
-                    entry_price=int(result.entry_price),
-                    stop_loss=int(result.stop_loss) if result.stop_loss else None,
-                    tp1=int(result.tp1) if result.tp1 else None,
-                    tp2=int(result.tp2) if result.tp2 else None,
+                    entry_price=float(result.entry_price),
+                    stop_loss=float(result.stop_loss) if result.stop_loss is not None else None,
+                    tp1=float(result.tp1) if result.tp1 is not None else None,
+                    tp2=float(result.tp2) if result.tp2 is not None else None,
                     reasoning=result.reasoning,
                 )
                 db.add(signal)

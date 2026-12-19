@@ -42,7 +42,8 @@ def get_json(url: str, params: Optional[dict] = None, timeout: float = 12.0) -> 
     if httpx is None:
         return None
     try:
-        r = httpx.get(url, params=params, timeout=timeout, headers=UA)
+        eff_timeout = httpx.Timeout(connect=min(2.5, timeout), read=timeout, write=timeout, pool=timeout)
+        r = httpx.get(url, params=params, timeout=eff_timeout, headers=UA)
         if r.status_code == 200:
             return r.json()
     except Exception:
@@ -54,7 +55,8 @@ def get_text(url: str, params: Optional[dict] = None, timeout: float = 12.0) -> 
     if httpx is None:
         return None
     try:
-        r = httpx.get(url, params=params, timeout=timeout, headers=UA)
+        eff_timeout = httpx.Timeout(connect=min(2.5, timeout), read=timeout, write=timeout, pool=timeout)
+        r = httpx.get(url, params=params, timeout=eff_timeout, headers=UA)
         if r.status_code == 200:
             return r.text
     except Exception:

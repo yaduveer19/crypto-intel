@@ -1,4 +1,4 @@
-import hashlib, os, jwt, json, logging
+import hashlib, hmac, os, secrets, jwt, logging
 from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, Header
 from sqlalchemy.orm import Session
@@ -9,9 +9,16 @@ from app.auth.models import User
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/auth", tags=["auth"])
 
-SECRET_KEY = os.getenv("JWT_SECRET", "crypto-intel-secret-key-change-in-prod")
+_env_jwt_secret = os.getenv("JWT_SECRET")
+if _env_jwt_secret:
+    SECRET_KEY = _env_jwt_secret
+else:
+    SECRET_KEY = secrets.token_hex(32)
+    logger.warning("[auth] JWT_SECRET not set — generated ephemeral secret; tokens will invalidate on restart.")
+
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE = 30  # days
+PBKDF2_ITERATIONS = 260_000
 
 
 class AuthRegister(BaseModel):
@@ -26,7 +33,29 @@ class AuthLogin(BaseModel):
 
 
 def hash_password(password: str) -> str:
-    return hashlib.sha256(password.encode()).hexdigest()
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    if not stored_hash:
+        return False
+    if stored_hash.startswith("pbkdf2_sha256$"):
+        try:
+            _, iters_s, salt_hex, hash_hex = stored_hash.split("$", 3)
+            dk = hashlib.pbkdf2_hmac(
+                "sha256",
+                password.encode("utf-8"),
+                bytes.fromhex(salt_hex),
+                int(iters_s),
+            )
+            return hmac.compare_digest(dk.hex(), hash_hex)
+        except Exception:
+            return False
+    # Constant-time fallback check for legacy SHA-256 hashes (migrated on next password reset)
+    legacy = hashlib.sha256(password.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(legacy, stored_hash)
 
 
 def create_token(user_id: int, email: str) -> str:
@@ -72,10 +101,14 @@ def register(body: AuthRegister, db: Session = Depends(get_db)):
 @router.post("/login")
 def login(body: AuthLogin, db: Session = Depends(get_db)):
     user = db.query(User).filter(User.email == body.email).first()
-    if not user or user.password_hash != hash_password(body.password):
+    if not user or not verify_password(body.password, user.password_hash):
         raise HTTPException(401, "Invalid email or password")
     if not user.is_active:
         raise HTTPException(403, "Account disabled")
+    # Transparently upgrade legacy SHA-256 hash on successful login
+    if not user.password_hash.startswith("pbkdf2_sha256$"):
+        user.password_hash = hash_password(body.password)
+        db.commit()
     token = create_token(user.id, user.email)
     return {"token": token, "user": {"id": user.id, "email": user.email, "name": user.name, "plan": user.plan}}
 

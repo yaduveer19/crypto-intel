@@ -1,4 +1,26 @@
-from app.strategies.engine import BaseStrategy, StrategyResult, register_strategy, ema, calculate_atr
+from app.strategies.engine import BaseStrategy, StrategyResult, register_strategy, calculate_atr
+
+
+def _ema_series(values, period):
+    """O(N) iterative EMA series."""
+    n = len(values)
+    if n == 0 or period <= 0:
+        return []
+    if n < period:
+        out = []
+        s = 0.0
+        for i, v in enumerate(values):
+            s += v
+            out.append(s / (i + 1))
+        return out
+    k = 2.0 / (period + 1.0)
+    out = [None] * n
+    e = sum(values[:period]) / period
+    out[period - 1] = e
+    for i in range(period, n):
+        e = (values[i] - e) * k + e
+        out[i] = e
+    return out
 
 
 @register_strategy
@@ -20,24 +42,23 @@ class MACDMomentumStrategy(BaseStrategy):
         if len(closes) < p["slow"] + p["signal"] + 5:
             return StrategyResult(reasoning="Insufficient data")
 
-        fast_ema = ema(closes, p["fast"])
-        slow_ema = ema(closes, p["slow"])
-        macd_line = fast_ema - slow_ema
+        # O(N) vectorized/iterative EMA & MACD calculation
+        fast_series = _ema_series(closes, p["fast"])
+        slow_series = _ema_series(closes, p["slow"])
+        macd_values = [
+            f - s
+            for f, s in zip(fast_series, slow_series)
+            if f is not None and s is not None
+        ]
+        if len(macd_values) < p["signal"] + 2:
+            return StrategyResult(reasoning="Insufficient MACD history")
 
-        # Build MACD history for signal line
-        macd_values = []
-        for i in range(p["slow"], len(closes)):
-            fe = ema(closes[:i + 1], p["fast"])
-            se = ema(closes[:i + 1], p["slow"])
-            macd_values.append(fe - se)
+        signal_series = _ema_series(macd_values, p["signal"])
+        if signal_series[-1] is None or signal_series[-2] is None:
+            return StrategyResult(reasoning="Insufficient MACD signal history")
 
-        signal_line = ema(macd_values, p["signal"]) if len(macd_values) >= p["signal"] else 0
-        histogram = macd_line - signal_line
-
-        # Previous values for crossover detection
-        prev_macd_values = macd_values[:-1] if len(macd_values) > 1 else []
-        prev_signal = ema(prev_macd_values, p["signal"]) if len(prev_macd_values) >= p["signal"] else 0
-        prev_hist = (macd_values[-2] if len(macd_values) > 1 else 0) - prev_signal if len(macd_values) > 1 else 0
+        histogram = macd_values[-1] - signal_series[-1]
+        prev_hist = macd_values[-2] - signal_series[-2]
 
         current_price = closes[-1]
         atr = calculate_atr(highs, lows, closes)
