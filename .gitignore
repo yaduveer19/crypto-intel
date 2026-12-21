@@ -30,3 +30,11 @@ pgdata/
 # Local runtime state (paper account, telegram creds)
 paper_state.json
 telegram_state.json
+
+# YADUVEER QUANT OS secrets & runtime state
+.vault.enc
+.vault.key
+quant_os.db*
+os_events.jsonl
+os_llm_config.json
+KILL_SWITCH.flag

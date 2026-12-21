@@ -1,0 +1,9 @@
+# YADUVEER QUANT OS — Desktop & Core Runtime Dependencies
+# Note: keyring, cryptography, duckdb, pyarrow, pyyaml, aiohttp are pre-installed on this machine.
+pywebview
+keyring
+cryptography
+duckdb
+pyarrow
+pyyaml
+aiohttp

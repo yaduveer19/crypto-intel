@@ -18,12 +18,14 @@ import {
   Search,
   CornerDownLeft,
   ArrowUpRight,
+  Cpu,
 } from 'lucide-react'
 
 const navGroups = [
   {
     label: 'Markets',
     items: [
+      { href: '/dashboard/os', label: 'Quant OS', icon: Cpu, keywords: 'yaduveer quant os mission control arena challenge vault nvidia delta autopilot' },
       { href: '/dashboard', label: 'Dashboard', icon: LayoutDashboard, keywords: 'overview home verdict brief' },
       { href: '/dashboard/market', label: 'Market Data', icon: LineChart, keywords: 'candlestick orderbook cvd footprint vwap' },
       { href: '/dashboard/intel', label: 'Intel Pro', icon: Satellite, keywords: 'globe funding arbitrage liquidations macro news onchain' },
@@ -52,6 +54,7 @@ const navGroups = [
 ]
 
 const sectionTitles: Record<string, string> = {
+  '/dashboard/os': 'Yaduveer Quant OS',
   '/dashboard': 'Dashboard',
   '/dashboard/analyze': 'Analyze',
   '/dashboard/market': 'Market Data',

@@ -54,6 +54,13 @@ try:
 except Exception as _qe:
     logger.warning(f"[quant] optional router not mounted: {_qe}")
 
+# Mount optional YADUVEER QUANT OS router
+try:
+    from app.os_core.routes import router as os_router
+    app.include_router(os_router)
+except Exception as _oe:
+    logger.warning(f"[os_core] optional router not mounted: {_oe}")
+
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
 EXCHANGES = ["binance", "bybit", "okx", "deribit", "hyperliquid"]
 _FALLBACK_BASES = {"BTCUSDT": 67500.0, "ETHUSDT": 3450.0, "SOLUSDT": 145.0}
